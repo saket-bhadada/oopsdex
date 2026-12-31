@@ -36,6 +36,7 @@ oopsdex check --plugin empty-catch.wasm      # also a check that somebody wrote 
 oopsdex check --sarif > results.sarif        # for the security tab of GitHub, for GitLab and editors
 
 oopsdex packages                             # known security problems in installed packages (needs internet)
+oopsdex packages --image shop:latest         # known security problems in a Docker image or saved .tar file
 oopsdex packages --offline-db problems.zip   # the same without internet, with a file that you downloaded before
 
 oopsdex watch                                # the outside addresses in this folder's code

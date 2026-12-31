@@ -98,8 +98,8 @@ func (o *Offline) part(name string) *zip.File {
 func ecosystems(list []Package) []string {
 	var all []string
 	for _, p := range list {
-		if !slices.Contains(all, p.Ecosystem) {
-			all = append(all, p.Ecosystem)
+		if e := family(p.Ecosystem); !slices.Contains(all, e) {
+			all = append(all, e)
 		}
 	}
 	return all
@@ -107,9 +107,11 @@ func ecosystems(list []Package) []string {
 
 // read takes everything about these packages out of the file.
 func (o *Offline) read(list []Package) error {
-	names := map[[2]string]bool{}
+	byFamily := map[[2]string]bool{}
+	wanted := map[[2]string]bool{}
 	for _, p := range list {
-		names[[2]string{p.Ecosystem, p.Name}] = true
+		byFamily[[2]string{family(p.Ecosystem), p.Name}] = true
+		wanted[[2]string{p.Ecosystem, p.Name}] = true
 	}
 	o.records, o.php = map[[2]string][]record{}, nil
 	for _, e := range ecosystems(list) {
@@ -121,7 +123,7 @@ func (o *Offline) read(list []Package) error {
 		if err != nil {
 			return o.damaged()
 		}
-		if err := o.readEcosystem(e, in, names); err != nil {
+		if err := o.readEcosystem(e, in, byFamily, wanted); err != nil {
 			return o.damaged()
 		}
 		if e != "Packagist" {
@@ -160,7 +162,7 @@ func inner(file io.ReaderAt, part *zip.File) (*zip.Reader, error) {
 // JSON, and npm has more than 200,000 records.
 var packageName = regexp.MustCompile(`"name"\s*:\s*("(?:[^"\\]|\\.)*")`)
 
-func (o *Offline) readEcosystem(ecosystem string, in *zip.Reader, names map[[2]string]bool) error {
+func (o *Offline) readEcosystem(ecosystem string, in *zip.Reader, byFamily, wanted map[[2]string]bool) error {
 	var mu sync.Mutex
 	var work sync.WaitGroup
 	files := make(chan *zip.File)
@@ -176,20 +178,34 @@ func (o *Offline) readEcosystem(ecosystem string, in *zip.Reader, names map[[2]s
 				if errs[i] = unpack(&data, f); errs[i] != nil {
 					continue
 				}
-				found := map[[2]string]bool{}
+				hit := false
 				for _, m := range packageName.FindAllSubmatch(data.Bytes(), -1) {
 					var name string
 					if json.Unmarshal(m[1], &name) == nil {
-						if who := [2]string{ecosystem, normalName(ecosystem, name)}; names[who] {
-							found[who] = true
+						if byFamily[[2]string{ecosystem, normalName(ecosystem, name)}] {
+							hit = true
+							break
 						}
 					}
 				}
-				if len(found) == 0 {
+				if !hit {
 					continue
 				}
 				var r record
 				if errs[i] = json.Unmarshal(data.Bytes(), &r); errs[i] != nil {
+					continue
+				}
+				found := map[[2]string]bool{}
+				for _, a := range r.Affected {
+					if a.Package.Ecosystem == "" || a.Package.Name == "" {
+						continue
+					}
+					who := [2]string{a.Package.Ecosystem, normalName(a.Package.Ecosystem, a.Package.Name)}
+					if wanted[who] {
+						found[who] = true
+					}
+				}
+				if len(found) == 0 {
 					continue
 				}
 				mu.Lock()
@@ -254,7 +270,7 @@ func (r record) names(p Package) bool {
 		if a.Package.Ecosystem != p.Ecosystem || normalName(p.Ecosystem, a.Package.Name) != p.Name {
 			continue
 		}
-		if slices.ContainsFunc(a.Versions, func(v string) bool { return sameVersion(v, p.Version) }) {
+		if slices.ContainsFunc(a.Versions, func(v string) bool { return sameVersionIn(p.Ecosystem, v, p.Version) }) {
 			return true
 		}
 	}
@@ -314,7 +330,13 @@ func DownloadOffline(from Sources, name string, ecosystems []string, say func(st
 		say(fmt.Sprintf("%s: %.1f MB", name, float64(size)/1e6))
 		return nil
 	}
+	var families []string
 	for _, e := range ecosystems {
+		if fam := family(e); !slices.Contains(families, fam) {
+			families = append(families, fam)
+		}
+	}
+	for _, e := range families {
 		if err := add(e+".zip", from.Downloads+"/"+url.PathEscape(e)+"/all.zip"); err != nil {
 			return err
 		}
@@ -330,7 +352,7 @@ func DownloadOffline(from Sources, name string, ecosystems []string, say func(st
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if err := usable(tmp.Name(), ecosystems); err != nil {
+	if err := usable(tmp.Name(), families); err != nil {
 		return err
 	}
 	if err := os.Chmod(tmp.Name(), 0o644); err != nil {

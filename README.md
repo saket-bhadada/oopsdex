@@ -131,6 +131,7 @@ oopsdex watch --docker shop-app-1            # the errors of a container, as the
 oopsdex check                                # possible security problems in this folder
 oopsdex check --since main                   # only on the lines that you changed
 oopsdex packages                             # known security problems in installed packages
+oopsdex packages --image shop:latest         # known security problems in a Docker image
 oopsdex doctor                               # everything at once, one line for each part
 ```
 

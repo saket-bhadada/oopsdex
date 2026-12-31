@@ -61,6 +61,23 @@ like a private registry, or if your settings say it: `.npmrc`, `.yarnrc.yml`,
 `pnpm-workspace.yaml`, `--index-url` in requirements files, and `GOPRIVATE`. With
 `--extra-index-url`, nobody can tell which packages come from there, so all names are sent.
 
+### Docker images
+
+`oopsdex packages --image` also checks the OS packages inside a Docker image (Debian, Ubuntu
+and Alpine), either straight from Docker or from a `.tar` file made by `docker save`:
+
+```sh
+oopsdex packages --image shop:latest
+oopsdex packages --image shop.tar
+oopsdex packages --image shop:latest --offline-db problems.zip
+```
+
+It reads the image archive in memory without unpacking files to disk, reports which layer
+introduced each vulnerable package, and says when updating to a newer base image is the fix.
+With OSV.dev, it sends only source package names, OS-versioned ecosystems (like `Debian:12` or
+`Alpine:v3.20`) and versions — never the image name, layer commands or file paths. With
+`--offline-db`, nothing is sent.
+
 ## Who does your app talk to?
 
 `oopsdex watch` lists every outside address in your code and settings, with the file

@@ -18,6 +18,12 @@ func (r Result) Fix() Fix {
 	const bigStep = "That is a big step, so read first what changed."
 	to := r.UpdateTo
 	var f Fix
+	var knownFiles []string
+	for _, file := range r.Files {
+		if _, ok := formatOf(file); ok {
+			knownFiles = append(knownFiles, file)
+		}
+	}
 	switch {
 	case len(r.Problems) > 0 && r.Problems[0].Malicious: // the worst problem is the first
 		f.Todo = "Somebody made this version to attack people. Remove it now.\n" +
@@ -42,9 +48,13 @@ func (r Result) Fix() Fix {
 			f.Todo = "Update to " + to + " or newer. " + bigStep
 			return f
 		}
+		if len(knownFiles) == 0 {
+			f.Todo = "Update to " + to + " or newer."
+			return f
+		}
 		f.Todo = "Update to " + to + " or newer:"
 	}
-	for i, file := range r.Files {
+	for i, file := range knownFiles {
 		if i == maxUpdates {
 			f.Updates = append(f.Updates, "and the same for the other lists that have it")
 			break

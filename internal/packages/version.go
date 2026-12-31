@@ -73,10 +73,25 @@ func part(parts []string, i int) int {
 }
 
 // BigStep reports whether an update can break code: another first number, or another second
-// one while the first is 0.
+// one while the first is 0. For Debian/Ubuntu versions, different epochs also count as a big
+// step, and the epoch prefix itself is not treated as the major version number.
 func BigStep(from, to string) bool {
-	x, y := versionParts(from), versionParts(to)
+	fe, fv := splitEpoch(from)
+	te, tv := splitEpoch(to)
+	if fe != te {
+		return true
+	}
+	x, y := versionParts(fv), versionParts(tv)
 	return part(x, 0) != part(y, 0) || part(x, 0) == 0 && part(x, 1) != part(y, 1)
+}
+
+func splitEpoch(v string) (int, string) {
+	if e, rest, ok := strings.Cut(strings.TrimSpace(v), ":"); ok {
+		if n, err := strconv.Atoi(e); err == nil && n >= 0 {
+			return n, rest
+		}
+	}
+	return 0, v
 }
 
 // versionRange is where a problem begins and ends. Both ends can be empty if it doesn't end.
@@ -85,13 +100,19 @@ type versionRange struct {
 	after      bool   // the first version with the problem comes after introduced
 	fixed      string // the first version without it
 	last       string // or the last one with it, if nobody wrote down which one fixed it
+	ecosystem  string // whose rules compare the versions. Empty for the usual ones
 }
 
+func (r versionRange) compare(a, b string) int { return compareIn(r.ecosystem, a, b) }
+
 func (r versionRange) has(version string) bool {
-	start := compare(r.introduced, version)
+	start := -1
+	if r.introduced != "0" || r.after {
+		start = r.compare(r.introduced, version)
+	}
 	return (start < 0 || start == 0 && !r.after) &&
-		(r.fixed == "" || compare(version, r.fixed) < 0) &&
-		(r.last == "" || compare(version, r.last) <= 0)
+		(r.fixed == "" || r.compare(version, r.fixed) < 0) &&
+		(r.last == "" || r.compare(version, r.last) <= 0)
 }
 
 func affects(ranges []versionRange, version string) bool {
@@ -101,7 +122,7 @@ func affects(ranges []versionRange, version string) bool {
 // fix returns the first version after this one that is outside of all ranges. It is empty if
 // the version is already outside, or if a range has no fix.
 func fix(ranges []versionRange, version string) string {
-	at := version
+	at, exact := version, false
 	for range 1000 { // each step leaves one range at least
 		i := slices.IndexFunc(ranges, func(r versionRange) bool { return r.has(at) })
 		if i < 0 {
@@ -110,10 +131,13 @@ func fix(ranges []versionRange, version string) string {
 		if ranges[i].fixed == "" {
 			return ""
 		}
-		at = ranges[i].fixed
+		at, exact = ranges[i].fixed, schemeOf(ranges[i].ecosystem) != usual
 	}
 	if at == version {
 		return ""
+	}
+	if exact { // a version of Debian or Alpine is exactly what the list says
+		return at
 	}
 	return strings.TrimSuffix(at, early)
 }

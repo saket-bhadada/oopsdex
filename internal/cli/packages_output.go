@@ -118,6 +118,89 @@ func shorten(text string, most int) string {
 	return strings.TrimRight(text, " ,:;-(") + " …"
 }
 
+// printImageHeader says what was found in a Docker image and what is sent.
+func printImageHeader(w io.Writer, target string, img packages.Image, offline string) {
+	fmt.Fprintf(w, "Found %s in image %s (%s, %s, %s).\n",
+		plural(len(img.Packages), "package"), printable(target), printable(img.OS), printable(img.Ecosystem), plural(img.Layers, "layer"))
+	if n := len(img.Packages); n > 0 && offline != "" {
+		fmt.Fprintf(w, "Looking for %s in %s. Nothing is sent.\n", plural(n, "package"), printable(offline))
+	} else if n > 0 {
+		fmt.Fprintf(w, "Asking OSV.dev about %s. It gets the names and versions, and nothing else.\n", plural(n, "package"))
+	}
+	fmt.Fprintln(w)
+}
+
+// printImagePackages shows vulnerable OS packages found in a Docker image, with layer origin
+// and base-image upgrade advice when applicable.
+func printImagePackages(w io.Writer, img packages.Image, results []packages.Result, all string) {
+	problems := 0
+	inBase := 0
+	for i, r := range results {
+		problems += len(r.Problems)
+		detail := img.Details[[2]string{r.Name, r.Version}]
+		if detail.InBase {
+			inBase++
+		}
+		if i < maxPackages {
+			printImagePackage(w, r, detail, all)
+		}
+	}
+	if more := len(results) - maxPackages; more > 0 {
+		fmt.Fprintf(w, "… and %s (%s)\n\n", plural(more, "more package"), all)
+	}
+	if len(results) == 0 {
+		fmt.Fprintf(w, "No known security problems in %s. That doesn't prove the image is secure:\n", plural(len(img.Packages), "package"))
+		fmt.Fprintln(w, "the lists only have the problems that somebody found and reported.")
+		return
+	}
+	fmt.Fprintf(w, "%s in %d of %s.\n\n",
+		plural(problems, "known security problem"), len(results), plural(len(img.Packages), "package"))
+	if inBase > 0 {
+		fmt.Fprintf(w, "- %s came from the base image: update to a newer base image and rebuild.\n", plural(inBase, "vulnerable package"))
+	}
+	fmt.Fprintln(w, "- Begin with the critical and high ones. Your app may not use the part with the problem.")
+	fmt.Fprintln(w, "- Run your tests after updating and rebuilding the image.")
+}
+
+func printImagePackage(w io.Writer, r packages.Result, detail packages.ImagePackage, all string) {
+	fmt.Fprintf(w, "⚠️  %s %s: %s\n", printable(r.Name), printable(r.Version), plural(len(r.Problems), "known security problem"))
+	if len(detail.Binaries) > 1 || (len(detail.Binaries) == 1 && detail.Binaries[0] != r.Name) {
+		fmt.Fprintf(w, "   packages: %s\n", printable(strings.Join(detail.Binaries, ", ")))
+	}
+	if detail.Layer >= 0 {
+		label := fmt.Sprintf("layer %d", detail.Layer)
+		if detail.InBase {
+			label += " (base image)"
+		}
+		if detail.Command != "" {
+			label += ": " + shorten(printable(detail.Command), maxTitle)
+		}
+		fmt.Fprintf(w, "   %s\n", label)
+	}
+	fmt.Fprintln(w)
+	for i, p := range r.Problems {
+		if i == maxProblems {
+			fmt.Fprintf(w, "     … and %d more (%s)\n", len(r.Problems)-i, all)
+			break
+		}
+		fmt.Fprintf(w, "     %-8s  %s\n               %s\n", p.Severity, shorten(printable(p.Title), maxTitle), printable(p.Link))
+	}
+	fmt.Fprintln(w)
+	dashboard.Heading(w, "Fix")
+	fix := r.Fix()
+	for _, line := range slices.Concat(strings.Split(fix.Todo, "\n"), []string{fix.Else}) {
+		if line != "" {
+			fmt.Fprintf(w, "     %s\n", printable(line))
+		}
+	}
+	if detail.InBase {
+		fmt.Fprintln(w, "     This package came from the base image. Pull a newer base image and rebuild.")
+	} else if detail.Layer > 0 {
+		fmt.Fprintln(w, "     Update this package in your Dockerfile and rebuild the image.")
+	}
+	fmt.Fprintln(w)
+}
+
 // jsonPackageProblem is the --json format of packages. Other tools depend on it: add
 // fields freely, but don't rename or remove any.
 type jsonPackageProblem struct {
@@ -125,6 +208,10 @@ type jsonPackageProblem struct {
 	Version   string   `json:"version"`
 	Ecosystem string   `json:"ecosystem"`
 	Files     []string `json:"files"`
+	Binaries  []string `json:"binaries,omitempty"`
+	Layer     *int     `json:"layer,omitempty"`
+	CreatedBy string   `json:"created_by,omitempty"`
+	BaseImage bool     `json:"base_image,omitempty"`
 	ID        string   `json:"id"`
 	Aliases   []string `json:"aliases,omitempty"`
 	Title     string   `json:"title"`
@@ -141,6 +228,29 @@ func printPackagesJSON(w io.Writer, results []packages.Result) error {
 	enc.SetEscapeHTML(false)
 	enc.SetIndent("", "  ")
 	return enc.Encode(packageProblems(results))
+}
+
+func printImagePackagesJSON(w io.Writer, img packages.Image, results []packages.Result) error {
+	list := packageProblems(results)
+	for i := range list {
+		detail, ok := img.Details[[2]string{list[i].Package, list[i].Version}]
+		if !ok {
+			continue
+		}
+		if len(detail.Binaries) > 0 {
+			list[i].Binaries = detail.Binaries
+		}
+		if detail.Layer >= 0 {
+			l := detail.Layer
+			list[i].Layer = &l
+		}
+		list[i].CreatedBy = detail.Command
+		list[i].BaseImage = detail.InBase
+	}
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	return enc.Encode(list)
 }
 
 // packageProblems lists every problem with its package, as --json and the AI tools get it.

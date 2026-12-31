@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"archive/tar"
 	"archive/zip"
 	"bytes"
 	"encoding/json"
@@ -9,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -254,6 +256,239 @@ func TestPackagesOffline(t *testing.T) {
 	} {
 		if code, _, errOut := run(tt.args...); code != exitFailure || !strings.Contains(errOut, tt.want) {
 			t.Errorf("%q: exit code %d, error %q", tt.args, code, errOut)
+		}
+	}
+}
+
+func makeCLIDockerTar(t *testing.T, layers [][]struct{ name, body string }, history []struct {
+	cmd   string
+	empty bool
+}) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	var layerPaths []string
+	for i, entries := range layers {
+		var lbuf bytes.Buffer
+		ltw := tar.NewWriter(&lbuf)
+		for _, e := range entries {
+			ltw.WriteHeader(&tar.Header{Name: e.name, Mode: 0o644, Size: int64(len(e.body))})
+			ltw.Write([]byte(e.body))
+		}
+		ltw.Close()
+		lp := fmt.Sprintf("layer%d/layer.tar", i)
+		layerPaths = append(layerPaths, lp)
+		tw.WriteHeader(&tar.Header{Name: lp, Mode: 0o644, Size: int64(lbuf.Len())})
+		tw.Write(lbuf.Bytes())
+	}
+	type hItem struct {
+		CreatedBy  string `json:"created_by"`
+		EmptyLayer bool   `json:"empty_layer,omitempty"`
+	}
+	var hist []hItem
+	for _, h := range history {
+		hist = append(hist, hItem{CreatedBy: h.cmd, EmptyLayer: h.empty})
+	}
+	cfg, _ := json.Marshal(struct {
+		History []hItem `json:"history,omitempty"`
+	}{History: hist})
+	tw.WriteHeader(&tar.Header{Name: "config.json", Mode: 0o644, Size: int64(len(cfg))})
+	tw.Write(cfg)
+	man, _ := json.Marshal([]struct {
+		Config string   `json:"Config"`
+		Layers []string `json:"Layers"`
+	}{{Config: "config.json", Layers: layerPaths}})
+	tw.WriteHeader(&tar.Header{Name: "manifest.json", Mode: 0o644, Size: int64(len(man))})
+	tw.Write(man)
+	tw.Close()
+	return buf.Bytes()
+}
+
+func TestPackagesImage(t *testing.T) {
+	vulnTar := makeCLIDockerTar(t,
+		[][]struct{ name, body string }{
+			{
+				{"etc/os-release", "ID=debian\nVERSION_ID=\"12\"\nPRETTY_NAME=\"Debian GNU/Linux 12 (bookworm)\"\n"},
+				{"var/lib/dpkg/status", "Package: libssl3\nStatus: install ok installed\nSource: openssl\nVersion: 3.0.11-1~deb12u1\n"},
+			},
+			{
+				{"var/lib/dpkg/status", "Package: libssl3\nStatus: install ok installed\nSource: openssl\nVersion: 3.0.11-1~deb12u1\n\nPackage: curl\nStatus: install ok installed\nVersion: 7.88.1-10\n"},
+			},
+		},
+		[]struct {
+			cmd   string
+			empty bool
+		}{
+			{"ADD rootfs /", false},
+			{"ENV FOO=bar", true},
+			{"/bin/sh -c apt-get install -y curl", false},
+		},
+	)
+	cleanTar := makeCLIDockerTar(t,
+		[][]struct{ name, body string }{
+			{
+				{"etc/os-release", "ID=debian\nVERSION_ID=\"12\"\nPRETTY_NAME=\"Debian GNU/Linux 12 (bookworm)\"\n"},
+				{"var/lib/dpkg/status", "Package: base-files\nStatus: install ok installed\nVersion: 12.4\n"},
+			},
+		},
+		[]struct {
+			cmd   string
+			empty bool
+		}{{"ADD rootfs /", false}},
+	)
+	scratchTar := makeCLIDockerTar(t, [][]struct{ name, body string }{{}}, nil)
+
+	dir := t.TempDir()
+	vulnPath := filepath.Join(dir, "vuln.tar")
+	cleanPath := filepath.Join(dir, "clean.tar")
+	scratchPath := filepath.Join(dir, "scratch.tar")
+	os.WriteFile(vulnPath, vulnTar, 0o644)
+	os.WriteFile(cleanPath, cleanTar, 0o644)
+	os.WriteFile(scratchPath, scratchTar, 0o644)
+
+	debSSL := `{"id":"DEBIAN-CVE-1","summary":"OpenSSL issue","affected":[{"package":{"name":"openssl","ecosystem":"Debian:12"},"ranges":[{"type":"ECOSYSTEM","events":[{"introduced":"0"},{"fixed":"3.0.11-1~deb12u2"}]}],"ecosystem_specific":{"urgency":"high"}}]}`
+	debCurl := `{"id":"DEBIAN-CVE-2","summary":"Curl issue","affected":[{"package":{"name":"curl","ecosystem":"Debian:12"},"ranges":[{"type":"ECOSYSTEM","events":[{"introduced":"0"},{"fixed":"7.88.1-10+deb12u5"}]}],"ecosystem_specific":{"urgency":"medium"}}]}`
+	var debZip bytes.Buffer
+	zw := zip.NewWriter(&debZip)
+	f1, _ := zw.Create("DEBIAN-CVE-1.json")
+	io.WriteString(f1, debSSL)
+	f2, _ := zw.Create("DEBIAN-CVE-2.json")
+	io.WriteString(f2, debCurl)
+	zw.Close()
+
+	osv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/Debian/all.zip":
+			w.Write(debZip.Bytes())
+		case "/v1/querybatch":
+			body, _ := io.ReadAll(r.Body)
+			var q struct{ Queries []json.RawMessage }
+			json.Unmarshal(body, &q)
+			var res []string
+			for _, item := range q.Queries {
+				if strings.Contains(string(item), "openssl") || strings.Contains(string(item), "curl") {
+					res = append(res, `{"vulns":[{"id":"X"}]}`)
+				} else {
+					res = append(res, `{}`)
+				}
+			}
+			fmt.Fprintf(w, `{"results":[%s]}`, strings.Join(res, ","))
+		case "/v1/query":
+			body, _ := io.ReadAll(r.Body)
+			if strings.Contains(string(body), "openssl") && strings.Contains(string(body), "deb12u1") {
+				fmt.Fprintf(w, `{"vulns":[%s]}`, debSSL)
+			} else if strings.Contains(string(body), `"7.88.1-10"`) {
+				fmt.Fprintf(w, `{"vulns":[%s]}`, debCurl)
+			} else {
+				fmt.Fprint(w, `{"vulns":[]}`)
+			}
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer osv.Close()
+
+	run := func(docker func(args ...string) *exec.Cmd, args ...string) (int, string, string) {
+		var out, errOut bytes.Buffer
+		app := App{
+			Advisories: packages.Sources{OSV: osv.URL, Packagist: osv.URL, Downloads: osv.URL},
+			Docker:     docker,
+			Stdout:     &out,
+			Stderr:     &errOut,
+		}
+		code := app.Run(append([]string{"packages"}, args...))
+		return code, out.String(), errOut.String()
+	}
+
+	// 1. Clean .tar -> exit 0
+	code, out, errOut := run(nil, "--image", cleanPath)
+	if code != exitOK || errOut != "" || !strings.Contains(out, "No known security problems") || !strings.Contains(out, "Asking OSV.dev about 1 package") {
+		t.Errorf("clean image: code=%d err=%q\n%s", code, errOut, out)
+	}
+
+	// 2. Vulnerable .tar -> exit 1 with layer origin, base-image hint, severity, fix, sent-data disclosure
+	code, out, errOut = run(nil, "--image", vulnPath)
+	if code != exitProblem || errOut != "" {
+		t.Errorf("vuln image: code=%d err=%q\n%s", code, errOut, out)
+	}
+	for _, want := range []string{
+		"Debian:12",
+		"Asking OSV.dev about 2 packages. It gets the names and versions, and nothing else.",
+		"openssl 3.0.11-1~deb12u1",
+		"packages: libssl3",
+		"layer 0 (base image)",
+		"Update to 3.0.11-1~deb12u2 or newer.",
+		"Pull a newer base image and rebuild.",
+		"curl 7.88.1-10",
+		"layer 1: apt-get install -y curl",
+		"Update to 7.88.1-10+deb12u5 or newer.",
+		"update to a newer base image and rebuild",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("vuln image output missing %q:\n%s", want, out)
+		}
+	}
+
+	// 3. --json output contains image fields and disclosure on stderr
+	code, out, errOut = run(nil, "--image", vulnPath, "--json")
+	if code != exitProblem {
+		t.Errorf("vuln json: code=%d err=%q", code, errOut)
+	}
+	var got []jsonPackageProblem
+	if err := json.Unmarshal([]byte(out), &got); err != nil || len(got) != 2 {
+		t.Fatalf("invalid json (%v): %s", err, out)
+	}
+	if !strings.Contains(errOut, "Asking OSV.dev about 2 packages.") {
+		t.Errorf("json mode should print disclosure on stderr: %q", errOut)
+	}
+	var sawSSL, sawCurl bool
+	for _, p := range got {
+		if p.Package == "openssl" && p.BaseImage && p.Layer != nil && *p.Layer == 0 && p.FixedIn == "3.0.11-1~deb12u2" {
+			sawSSL = true
+		}
+		if p.Package == "curl" && !p.BaseImage && p.Layer != nil && *p.Layer == 1 && p.CreatedBy == "apt-get install -y curl" {
+			sawCurl = true
+		}
+	}
+	if !sawSSL || !sawCurl {
+		t.Errorf("unexpected json items: %+v", got)
+	}
+
+	// 4. --download-db --image & --offline-db --image -> nothing sent
+	dbPath := filepath.Join(dir, "db.zip")
+	if code, out, errOut := run(nil, "--download-db", dbPath, "--image", vulnPath); code != exitOK || errOut != "" || !strings.Contains(out, "of Debian from OSV.dev") {
+		t.Fatalf("download-db --image: code=%d err=%q\n%s", code, errOut, out)
+	}
+	var offOut, offErr bytes.Buffer
+	offApp := App{
+		Advisories: packages.Sources{OSV: "http://127.0.0.1:1", Packagist: "http://127.0.0.1:1"},
+		Stdout:     &offOut,
+		Stderr:     &offErr,
+	}
+	if code := offApp.Run([]string{"packages", "--image", vulnPath, "--offline-db", dbPath}); code != exitProblem || !strings.Contains(offOut.String(), "Nothing is sent.") || !strings.Contains(offOut.String(), "openssl 3.0.11-1~deb12u1") {
+		t.Errorf("offline --image: code=%d err=%q\n%s", code, offErr.String(), offOut.String())
+	}
+
+	// 5. Error cases -> exit 2
+	missingDocker := func(args ...string) *exec.Cmd {
+		return exec.Command(filepath.Join(t.TempDir(), "no-such-docker"))
+	}
+	for _, tt := range []struct {
+		name   string
+		docker func(args ...string) *exec.Cmd
+		args   []string
+		want   string
+	}{
+		{"scratch image", nil, []string{"--image", scratchPath}, "scratch"},
+		{"missing tar", nil, []string{"--image", filepath.Join(dir, "nope.tar")}, "no file called"},
+		{"flag injection", missingDocker, []string{"--image", "--output=/tmp/pwn"}, "needs the name"},
+		{"missing docker", missingDocker, []string{"--image", "shop:latest"}, "Is Docker installed?"},
+		{"image with folder", nil, []string{"--image", cleanPath, dir}, "not a folder"},
+		{"empty --image", nil, []string{"--image"}, "needs the name"},
+	} {
+		code, _, errOut := run(tt.docker, tt.args...)
+		if code != exitFailure || !strings.Contains(errOut, tt.want) {
+			t.Errorf("%s: code=%d err=%q (want %q)", tt.name, code, errOut, tt.want)
 		}
 	}
 }

@@ -152,7 +152,7 @@ func ask(a source, list []Package) ([]Result, error) {
 			cmp.Compare(b.Problems[0].Severity, a.Problems[0].Severity),
 			cmp.Compare(len(b.Problems), len(a.Problems)),
 			cmp.Compare(a.Name, b.Name),
-			compare(a.Version, b.Version),
+			compareIn(a.Ecosystem, a.Version, b.Version),
 		)
 	})
 	return results, nil
@@ -228,6 +228,7 @@ type record struct {
 	Details   string
 	Aliases   []string
 	Withdrawn string
+	Severity  json.RawMessage // a list of scores, like CVSS or the one of Ubuntu
 	Affected  []struct {
 		Package  struct{ Name, Ecosystem string }
 		Versions []string
@@ -238,6 +239,7 @@ type record struct {
 				Last              string `json:"last_affected"`
 			}
 		}
+		Specific json.RawMessage `json:"ecosystem_specific"` // Debian says how urgent a problem is here
 	}
 	More struct {
 		Severity any
@@ -334,7 +336,7 @@ func newResult(p Package, list []Problem, later []versionRange) Result {
 		i := slices.IndexFunc(problem.ranges, func(v versionRange) bool { return v.has(p.Version) && v.last != "" })
 		if i < 0 {
 			allSay = false
-		} else if last := problem.ranges[i].last; r.Above == "" || compare(last, r.Above) > 0 {
+		} else if last := problem.ranges[i].last; r.Above == "" || compareIn(p.Ecosystem, last, r.Above) > 0 {
 			r.Above = last
 		}
 	}
@@ -412,7 +414,7 @@ func reaching(ranges []versionRange, version string) []versionRange {
 	next := -1
 	for i, r := range ranges {
 		end := cmp.Or(r.fixed, r.last)
-		if end != "" && compare(end, version) > 0 && (next < 0 || compare(end, cmp.Or(ranges[next].fixed, ranges[next].last)) < 0) {
+		if end != "" && r.compare(end, version) > 0 && (next < 0 || r.compare(end, cmp.Or(ranges[next].fixed, ranges[next].last)) < 0) {
 			next = i
 		}
 	}
@@ -443,16 +445,51 @@ func title(r record) string {
 	return text
 }
 
+// severity reads how bad a problem is. GitHub and Packagist name it. The lists of Linux
+// systems have their own words, or only a CVSS score.
 func severity(r record) Severity {
 	text, _ := r.More.Severity.(string)
-	switch strings.ToUpper(text) {
+	if s := severityWord(text); s != Unknown {
+		return s
+	}
+	var scores []struct{ Type, Score string }
+	json.Unmarshal(r.Severity, &scores) // what can't be read is unknown
+	for _, s := range scores {
+		if s.Type == "Ubuntu" {
+			if found := severityWord(s.Score); found != Unknown {
+				return found
+			}
+		}
+	}
+	found := Unknown
+	for _, a := range r.Affected {
+		var specific struct{ Urgency, Priority, Severity any }
+		json.Unmarshal(a.Specific, &specific)
+		for _, word := range []any{specific.Urgency, specific.Priority, specific.Severity} {
+			text, _ := word.(string)
+			found = max(found, severityWord(text))
+		}
+	}
+	if found != Unknown {
+		return found
+	}
+	for _, s := range scores {
+		if s.Type == "CVSS_V3" {
+			found = max(found, cvss3(s.Score))
+		}
+	}
+	return found
+}
+
+func severityWord(text string) Severity {
+	switch strings.ToUpper(strings.Trim(strings.TrimSpace(text), "*")) {
 	case "CRITICAL":
 		return Critical
-	case "HIGH":
+	case "HIGH", "IMPORTANT":
 		return High
 	case "MODERATE", "MEDIUM":
 		return Medium
-	case "LOW":
+	case "LOW", "NEGLIGIBLE", "UNIMPORTANT":
 		return Low
 	}
 	return Unknown
@@ -470,7 +507,7 @@ func rangesFor(p Package, r record) []versionRange {
 			}
 			for _, e := range g.Events {
 				if e.Introduced != "" {
-					out = append(out, versionRange{introduced: e.Introduced})
+					out = append(out, versionRange{introduced: e.Introduced, ecosystem: p.Ecosystem})
 				} else if len(out) > 0 {
 					out[len(out)-1].fixed, out[len(out)-1].last = e.Fixed, e.Last
 				}

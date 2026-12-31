@@ -200,6 +200,66 @@ func TestSent(t *testing.T) {
 	}
 }
 
+// TestSentImage proves image scans send only source package names, OS-versioned ecosystems, and versions.
+func TestSentImage(t *testing.T) {
+	tarData := makeDockerTar(t, [][]synthEntry{{
+		{name: "etc/os-release", body: "ID=debian\nVERSION_ID=12\nPRETTY_NAME=\"Debian GNU/Linux 12 (bookworm)\"\n"},
+		{name: "var/lib/dpkg/status", body: "Package: libssl3\nStatus: install ok installed\nSource: openssl\nVersion: 3.0.11-1~deb12u1\n"},
+	}}, []synthHistory{{createdBy: "RUN secret-build-step-token"}}, false)
+	img, err := ReadImage(strings.NewReader(string(tarData)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	l := &lists{osv: map[string]string{
+		"Debian:12 openssl 3.0.11-1~deb12u1": osvRecord("DEBIAN-CVE-1", `"CVE-2024-1"`, "HIGH", "Debian:12", "openssl", "0", "3.0.11-1~deb12u2"),
+	}}
+	if _, err := l.ask(t, img.Packages...); err != nil {
+		t.Fatal(err)
+	}
+	const about = `{"package":{"name":"openssl","ecosystem":"Debian:12"},"version":"3.0.11-1~deb12u1"}`
+	want := []string{
+		`POST /v1/querybatch {"queries":[` + about + `]}`,
+		`POST /v1/query ` + about,
+		`POST /v1/query ` + strings.Replace(about, "3.0.11-1~deb12u1", "3.0.11-1~deb12u2", 1),
+	}
+	if !slices.Equal(l.asked, want) {
+		t.Errorf("sent\n%s\nwant\n%s", strings.Join(l.asked, "\n"), strings.Join(want, "\n"))
+	}
+	for _, req := range l.asked {
+		for _, forbidden := range []string{"libssl3", "secret-build-step-token", "var/lib/dpkg", "shop:latest"} {
+			if strings.Contains(req, forbidden) {
+				t.Errorf("request leaked %q: %s", forbidden, req)
+			}
+		}
+	}
+}
+
+func TestOSSeverity(t *testing.T) {
+	var deb record
+	if err := json.Unmarshal([]byte(`{"id":"DEBIAN-CVE-1","affected":[{"package":{"name":"openssl","ecosystem":"Debian:12"},"ecosystem_specific":{"urgency":"high"}}]}`), &deb); err != nil {
+		t.Fatal(err)
+	}
+	if got := severity(deb); got != High {
+		t.Errorf("Debian urgency high -> %v, want high", got)
+	}
+
+	var ubu record
+	if err := json.Unmarshal([]byte(`{"id":"UBUNTU-CVE-1","severity":[{"type":"Ubuntu","score":"medium"}]}`), &ubu); err != nil {
+		t.Fatal(err)
+	}
+	if got := severity(ubu); got != Medium {
+		t.Errorf("Ubuntu medium -> %v, want medium", got)
+	}
+
+	var alp record
+	if err := json.Unmarshal([]byte(`{"id":"CVE-2024-9999","severity":[{"type":"CVSS_V3","score":"CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"}]}`), &alp); err != nil {
+		t.Fatal(err)
+	}
+	if got := severity(alp); got != Critical {
+		t.Errorf("CVSS 9.8 -> %v, want critical", got)
+	}
+}
+
 func TestManyPackages(t *testing.T) {
 	l := &lists{osv: map[string]string{"npm p2400 1.0.0": osvRecord("GHSA-1", ``, "LOW", "npm", "p2400", "0", "1.0.1")}}
 	var list []Package

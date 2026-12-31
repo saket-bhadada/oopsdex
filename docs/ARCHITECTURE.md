@@ -399,6 +399,11 @@ don't copy them into the handbook, because they change every hour.
 - `version.go` compares versions, to pick the update. For npm, Python, Go and Rust, OSV.dev
   itself decides which versions have a problem. For Packagist we do, because it answers with
   ranges like `>=7.4.0,<7.4.27`.
+- `image.go` reads Docker and OCI image archives safely in memory without writing files to disk,
+  replaying layers, whiteouts and symlinks to read OS package lists (`dpkg` and `apk`) and record
+  which layer introduced each package. `docker.go` streams `docker save` on non-JS builds so the
+  browser build keeps working. `version_os.go` implements Debian/Ubuntu (`dpkg`) and Alpine (`apk`)
+  version comparisons for both live fixes and `--offline-db`.
 
 Three rules keep it honest:
 

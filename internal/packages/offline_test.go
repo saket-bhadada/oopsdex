@@ -224,3 +224,47 @@ func TestOfflineMistakes(t *testing.T) {
 		t.Errorf("got the ecosystems %v", Ecosystems())
 	}
 }
+
+func TestOfflineImage(t *testing.T) {
+	deb12 := `{"id":"DEBIAN-12","summary":"Debian openssl","affected":[{"package":{"name":"openssl","ecosystem":"Debian:12"},"ranges":[{"type":"ECOSYSTEM","events":[{"introduced":"0"},{"fixed":"3.0.11-1+deb12u2"}]}],"ecosystem_specific":{"urgency":"high"}}]}`
+	deb11 := `{"id":"DEBIAN-11","summary":"Wrong release","affected":[{"package":{"name":"openssl","ecosystem":"Debian:11"},"ranges":[{"type":"ECOSYSTEM","events":[{"introduced":"0"},{"fixed":"9.9.9"}]}]}]}`
+	ubu24 := `{"id":"UBUNTU-24","summary":"Ubuntu curl","severity":[{"type":"Ubuntu","score":"medium"}],"affected":[{"package":{"name":"curl","ecosystem":"Ubuntu:24.04:LTS"},"ranges":[{"type":"ECOSYSTEM","events":[{"introduced":"0"},{"fixed":"8.5.0-2ubuntu10.1"}]}]}]}`
+	alp320 := `{"id":"ALPINE-320","summary":"Alpine busybox","severity":[{"type":"CVSS_V3","score":"CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"}],"affected":[{"package":{"name":"busybox","ecosystem":"Alpine:v3.20"},"ranges":[{"type":"ECOSYSTEM","events":[{"introduced":"0"},{"fixed":"1.36.1-r30"}]}]}]}`
+
+	list := []Package{
+		{Ecosystem: "Debian:12", Name: "openssl", Version: "3.0.11-1+deb12u1"},
+		{Ecosystem: "Ubuntu:24.04:LTS", Name: "curl", Version: "8.5.0-2ubuntu10"},
+		{Ecosystem: "Alpine:v3.20", Name: "busybox", Version: "1.36.1-r29"},
+	}
+
+	online := &lists{osv: map[string]string{
+		"Debian:12 openssl 3.0.11-1+deb12u1":    deb12,
+		"Ubuntu:24.04:LTS curl 8.5.0-2ubuntu10": ubu24,
+		"Alpine:v3.20 busybox 1.36.1-r29":       alp320,
+	}}
+	want, err := online.ask(t, list...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(want) != 3 {
+		t.Fatalf("expected 3 live findings, got %+v", want)
+	}
+
+	d := &downloads{files: map[string][]byte{
+		"/Debian/all.zip": zipped(t, deb12, deb11),
+		"/Ubuntu/all.zip": zipped(t, ubu24),
+		"/Alpine/all.zip": zipped(t, alp320),
+	}}
+	file := filepath.Join(t.TempDir(), "os-problems.zip")
+	// Passing versioned ecosystems should normalize to family buckets.
+	if err := d.save(t, file, "Debian:12", "Ubuntu:24.04:LTS", "Alpine:v3.20"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := offline(t, file).Ask(list)
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Errorf("offline image mismatch\nerr=%v\n got=%+v\nwant=%+v", err, got, want)
+	}
+	if slices.ContainsFunc(d.asked, func(a string) bool { return strings.Contains(a, ":") }) {
+		t.Errorf("DownloadOffline should request family buckets, asked %v", d.asked)
+	}
+}

@@ -123,6 +123,9 @@ Packages with known security problems (needs internet):
   oopsdex packages --download-db <file> [folder]
                                    download that file, or update it. With a folder, only what
                                    this project needs
+  oopsdex packages --image <image|file.tar>
+                                   check the OS packages in a Docker image (from "docker save",
+                                   or a .tar file), and show which layer brought each problem
 
 Outage check (needs internet):
   oopsdex status                   check every service Oopsdex knows
@@ -172,6 +175,7 @@ type App struct {
 	Program    update.Program                           // this copy of Oopsdex
 	Releases   string                                   // the address that leads to the newest release
 	Advisories packages.Sources                         // who knows the security problems of packages
+	Docker     func(args ...string) *exec.Cmd           // runs docker for packages --image. nil = real docker program
 	News       string                                   // the address of the news about versions
 	Wait       func() bool                              // called by explain --follow and run --watch until it returns false. nil = half a second, until Ctrl+C
 	Status     func([]outage.Detection) []outage.Result // asks if services are down, for doctor. nil = their status pages
@@ -243,7 +247,7 @@ func (a App) Run(args []string) int {
 		return code
 
 	case "packages":
-		code, err := runPackages(args, a.Advisories, stdout, stderr)
+		code, err := runPackages(args, a.Advisories, a.Docker, stdout, stderr)
 		if err != nil {
 			return fail(err)
 		}
@@ -882,8 +886,8 @@ func runCheck(args []string, checks []handbook.Check, newsAddress, version strin
 	return brokenPlugins(report, code, stderr)
 }
 
-// runPackages looks for known security problems in the packages that a project installs.
-func runPackages(args []string, advisories packages.Sources, stdout, stderr io.Writer) (int, error) {
+// runPackages looks for known security problems in the packages that a project or Docker image installs.
+func runPackages(args []string, advisories packages.Sources, docker func(args ...string) *exec.Cmd, stdout, stderr io.Writer) (int, error) {
 	args, file, err := takeFile(args, "--offline-db")
 	if err != nil {
 		return 0, err
@@ -892,11 +896,21 @@ func runPackages(args []string, advisories packages.Sources, stdout, stderr io.W
 	if err != nil {
 		return 0, err
 	}
+	args, image, hasImage, err := takeImage(args)
+	if err != nil {
+		return 0, err
+	}
 	if download != "" {
 		if file != "" {
 			return 0, errors.New("first download the file with --download-db, then use it with --offline-db")
 		}
+		if hasImage {
+			return downloadImageProblems(download, image, args, advisories, docker, stdout)
+		}
 		return downloadProblems(download, args, advisories, stdout)
+	}
+	if hasImage {
+		return runImagePackages(image, file, args, advisories, docker, stdout, stderr)
 	}
 	folder, asJSON, err := folderAndJSON("packages", args)
 	if err != nil {
@@ -953,6 +967,111 @@ func runPackages(args []string, advisories packages.Sources, stdout, stderr io.W
 	case len(list.Unread) > 0: // a problem could be in there
 		return 0, fmt.Errorf("%w. It wasn't checked", unread())
 	}
+	return exitOK, nil
+}
+
+// takeImage extracts --image <name|file.tar> from args.
+func takeImage(args []string) (rest []string, image string, has bool, err error) {
+	for i := 0; i < len(args); i++ {
+		name, value, hasValue := strings.Cut(args[i], "=")
+		if name != "--image" {
+			rest = append(rest, args[i])
+			continue
+		}
+		has = true
+		if !hasValue && i+1 < len(args) {
+			i++
+			value = args[i]
+		}
+		if value == "" || strings.HasPrefix(value, "-") {
+			return nil, "", true, errors.New("--image needs the name of a Docker image or a .tar file, like: oopsdex packages --image shop:latest")
+		}
+		image = value
+	}
+	return rest, image, has, nil
+}
+
+// runImagePackages scans the OS packages in a Docker image or saved TAR archive.
+func runImagePackages(image, offlineFile string, args []string, advisories packages.Sources, docker func(args ...string) *exec.Cmd, stdout, stderr io.Writer) (int, error) {
+	asJSON := false
+	for _, a := range args {
+		switch {
+		case a == "--json":
+			asJSON = true
+		case strings.HasPrefix(a, "-"):
+			return 0, fmt.Errorf("unknown option %s", a)
+		default:
+			return 0, errors.New("--image checks an image, not a folder. Use one of the two")
+		}
+	}
+	var offline *packages.Offline
+	var err error
+	if offlineFile != "" {
+		if offline, err = packages.OpenOffline(offlineFile); err != nil {
+			return 0, err
+		}
+		defer offline.Close()
+	}
+	img, err := packages.ReadImageFrom(image, docker)
+	if err != nil {
+		return 0, err
+	}
+	about := stdout
+	if asJSON {
+		about = stderr // JSON stays clean
+	}
+	printImageHeader(about, image, img, offlineFile)
+
+	var results []packages.Result
+	if offline == nil {
+		results, err = packages.Ask(advisories, img.Packages)
+	} else {
+		if from, old := offline.Old(img.Packages, time.Now()); old {
+			fmt.Fprintf(stderr, "Warning: %s is from %s, and newer problems aren't in it. To update it: oopsdex packages --download-db %[1]s\n",
+				printable(offlineFile), from.Format("2 January 2006"))
+		}
+		results, err = offline.Ask(img.Packages)
+	}
+	if err != nil {
+		return 0, err
+	}
+	if asJSON {
+		err = printImagePackagesJSON(stdout, img, results)
+	} else {
+		printImagePackages(stdout, img, results, "--json shows all")
+	}
+	if err != nil {
+		return 0, err
+	}
+	if len(results) > 0 {
+		return exitProblem, nil
+	}
+	return exitOK, nil
+}
+
+// downloadImageProblems downloads the offline DB bucket needed for a Docker image's OS.
+func downloadImageProblems(file, image string, args []string, from packages.Sources, docker func(args ...string) *exec.Cmd, stdout io.Writer) (int, error) {
+	for _, a := range args {
+		switch {
+		case a == "--json":
+			return 0, errors.New("--download-db prints no result, so it can't print JSON")
+		case strings.HasPrefix(a, "-"):
+			return 0, fmt.Errorf("unknown option %s", a)
+		default:
+			return 0, errors.New("--image checks an image, not a folder. Use one of the two")
+		}
+	}
+	img, err := packages.ReadImageFrom(image, docker)
+	if err != nil {
+		return 0, err
+	}
+	fam, _, _ := strings.Cut(img.Ecosystem, ":")
+	ecosystems := []string{fam}
+	fmt.Fprintf(stdout, "Downloading the known problems of %s from OSV.dev. Nothing is sent.\n", strings.Join(ecosystems, ", "))
+	if err := packages.DownloadOffline(from, file, ecosystems, func(part string) { fmt.Fprintln(stdout, "  "+part) }); err != nil {
+		return 0, err
+	}
+	fmt.Fprintf(stdout, "\nNow this works without internet:\n  oopsdex packages --image %s --offline-db %s\n", update.Quote(image), update.Quote(file))
 	return exitOK, nil
 }
 
